@@ -1,6 +1,5 @@
 name: Build MagiTV (FongMi fork)
 
-# 手动触发，或在 push 到 main 时触发
 on:
   workflow_dispatch:
   push:
@@ -34,10 +33,17 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      - name: 安装 Android SDK 组件
+      - name: 安装 Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: 安装所需 SDK 组件
         run: |
-          yes | ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
-          ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platform-tools" \
+                     "platforms;android-35" "platforms;android-36" \
+                     "build-tools;35.0.0" "build-tools;36.0.0" 2>&1 | tail -5
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms"
 
       - name: 生成签名证书
         working-directory: src
@@ -49,37 +55,52 @@ jobs:
             -storepass "${{ secrets.KEYSTORE_PASSWORD }}" \
             -keypass "${{ secrets.KEYSTORE_PASSWORD }}" \
             -dname "CN=ml1212, OU=MagiTV, O=ml1212, L=HongKong, C=HK"
+          ls -l release.keystore
 
-      - name: 写 local.properties（gradle 配置阶段必须存在）
+      - name: 写 local.properties（keystore 用绝对路径）
         working-directory: src
         run: |
           cat > local.properties <<EOF
-          sdk.dir=${ANDROID_HOME}
-          storeFile=release.keystore
+          sdk.dir=$ANDROID_HOME
+          storeFile=$GITHUB_WORKSPACE/src/release.keystore
           keyAlias=magitv
           storePassword=${{ secrets.KEYSTORE_PASSWORD }}
           keyPassword=${{ secrets.KEYSTORE_PASSWORD }}
           EOF
+          cat local.properties | sed 's/Password=.*/Password=***/'
 
-      - name: 换品牌（包名 / 应用名 / 默认接口）
+      - name: 换品牌（包名 / 应用名）
         working-directory: src
         run: |
           chmod +x ../custom/rebrand.sh
           ../custom/rebrand.sh
+          grep -n "applicationId" app/build.gradle || true
 
       - name: 编译（TV 版 leanback）
         working-directory: src
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleLeanbackRelease --no-daemon --stacktrace
+          set +e
+          ./gradlew :app:assembleLeanbackRelease --no-daemon --stacktrace 2>&1 | tee /tmp/build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "=========== 真正的错误在这里 ==========="
+            grep -n -A 25 "What went wrong" /tmp/build.log || echo "(没找到 What went wrong，输出结尾)"
+            echo "======================================="
+            echo "----- 最后 40 行 -----"
+            tail -40 /tmp/build.log
+          fi
+          exit $rc
 
       - name: 收集 APK
+        if: success()
         run: |
           mkdir -p out
           find src/app/build/outputs/apk -name "*.apk" -exec cp {} out/ \;
           ls -lh out
 
       - name: 上传产物
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: magitv-apk
